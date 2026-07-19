@@ -1,0 +1,34 @@
+{
+  "name": "lore",
+  "version": "0.1.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/smoke.mjs",
+    "build": "tsc",
+    "dev": "tsx src/cli.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "description": "Lore versions understanding. Git versions code.",
+  "type": "module",
+  "bin": {
+    "lore": "./dist/cli.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.104.1",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "better-sqlite3": "^12.10.0",
+    "commander": "^15.0.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^25.9.2",
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3"
+  },
+  "files": [
+    "dist"
+  ]
+}
