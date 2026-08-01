@@ -45,6 +45,18 @@ function check(name, cond, extra = "") {
   ])[0];
   check("classify decision from let's go with", classifyExchange(decision) === "decision");
 
+  const pivot = toExchanges([
+    {
+      role: "user",
+      text: "Instead of cookies, let's go with JWT auth in auth.js — decided for API clients.",
+    },
+    {
+      role: "assistant",
+      text: "Decided: JWT bearer tokens in auth.js; cookies abandoned for API clients.",
+    },
+  ])[0];
+  check("classify pivot 'abandoned for X' as decision", classifyExchange(pivot) === "decision");
+
   const noisy = toExchanges([
     { role: "user", text: "Please fix the failing unit test in parser.spec.ts" },
     { role: "assistant", text: "Updated the assertion; tests pass now." },

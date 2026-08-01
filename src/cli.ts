@@ -7,7 +7,8 @@ import { LoreGraph } from "./db/graph.js";
 import { CursorAdapter } from "./capture/cursor.js";
 import { ClaudeCodeAdapter } from "./capture/claude-code.js";
 import { WindsurfAdapter } from "./capture/windsurf.js";
-import { runCapture } from "./capture/pipeline.js";
+import { noteFsChanges, runCapture } from "./capture/pipeline.js";
+import { watchProjectFiles } from "./capture/fs-watch.js";
 import { getProjectBrief } from "./summarize/compressor.js";
 import { startMcpServer } from "./mcp/server.js";
 import type { CaptureAdapter, NodeKind } from "./types.js";
@@ -63,26 +64,33 @@ program
 
 program
   .command("watch")
-  .description("Run the capture daemon: poll platforms for new sessions")
+  .description("Run the capture daemon: poll platforms + watch filesystem for diffs")
   .option("-i, --interval <seconds>", "poll interval", "60")
-  .action(async (opts: { interval: string }) => {
+  .option("--no-fs", "disable live filesystem watching")
+  .action(async (opts: { interval: string; fs?: boolean }) => {
     const root = projectRoot(program.opts());
     const graph = graphFor(root);
     const interval = Math.max(5, Number(opts.interval)) * 1000;
-    console.log(`lore: watching for AI sessions every ${interval / 1000}s (ctrl-c to stop)`);
+    const useFs = opts.fs !== false;
+    console.log(
+      `lore: watching AI sessions every ${interval / 1000}s` +
+        (useFs ? " + filesystem changes" : "") +
+        " (ctrl-c to stop)"
+    );
     let running = false;
-    const tick = async () => {
+    const tick = async (reason: string) => {
       if (running) {
-        console.warn(`[lore] skipping tick — previous capture still running`);
+        console.warn(`[lore] skipping tick (${reason}) — previous capture still running`);
         return;
       }
       running = true;
       try {
         const r = await runCapture(graph, root, adapters());
-        if (r.nodesCreated > 0) {
+        if (r.nodesCreated > 0 || r.diffsAttributed > 0) {
           console.log(
             `[${new Date().toISOString()}] +${r.nodesCreated} node(s) from ${r.sessionsSeen} session(s)` +
-              (r.diffsAttributed ? ` (diffs→${r.diffsAttributed})` : "")
+              (r.diffsAttributed ? ` (diffs→${r.diffsAttributed})` : "") +
+              ` [${reason}]`
           );
         }
       } catch (err) {
@@ -91,8 +99,21 @@ program
         running = false;
       }
     };
-    await tick();
-    setInterval(tick, interval);
+    await tick("startup");
+    setInterval(() => tick("poll"), interval);
+
+    if (useFs) {
+      const watcher = watchProjectFiles(root, async (files) => {
+        noteFsChanges(graph, files);
+        await tick(`fs:${files.slice(0, 3).join(",")}${files.length > 3 ? "…" : ""}`);
+      });
+      const stop = () => {
+        watcher.close();
+        process.exit(0);
+      };
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+    }
   });
 
 program

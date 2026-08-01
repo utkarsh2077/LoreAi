@@ -40,26 +40,26 @@ export function classifyExchange(ex: Exchange): NodeKind {
   const conclusion = assistantConclusion(ex).toLowerCase();
   const intent = `${user}\n${conclusion}`;
 
-  // Strong failure / revert signals — prefer user asking to undo, or
-  // assistant explicitly confirming a revert/abandon.
+  // Strong user-driven revert / undo. Soft "abandoned for X" in a pivot
+  // does NOT count — that is usually a decision.
   const userFailed =
-    /\b(revert(ed)?|undo|roll\s*back|abandon|that didn'?t work|doesn'?t work|did not work|this broke)\b/.test(
+    /\b(revert(ed)?|undo|roll\s*back|that didn'?t work|doesn'?t work|did not work|this broke)\b/.test(
       user
-    );
+    ) || /\babandon (it|this|that|the)\b/.test(user);
   const assistantFailed =
-    /\b(revert(ed)?|rolled back|abandon(ed|ing)?|didn'?t work|doesn'?t work)\b/.test(
+    /\b(revert(ed)?|rolled back|didn'?t work|doesn'?t work)\b/.test(conclusion) ||
+    /\babandon(ed|ing)? (it|this|that|the (change|approach|flow|pr|commit|attempt))\b/.test(
       conclusion
     );
-  if (userFailed || assistantFailed) return "failed_attempt";
 
-  // Decision signals in user intent or assistant conclusion.
-  if (
+  const isDecision =
     /\b(decid(e|ed|ing)|decision|let'?s go with|we'?ll use|switch(ing)? to|instead of|chose|choosing|going with)\b/.test(
       intent
-    )
-  ) {
-    return "decision";
-  }
+    );
+
+  if (userFailed) return "failed_attempt";
+  if (isDecision) return "decision";
+  if (assistantFailed) return "failed_attempt";
 
   return "change";
 }

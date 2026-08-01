@@ -14,7 +14,8 @@
     "dist"
   ],
   "scripts": {
-    "test": "npm run build && node test/smoke.mjs && node test/unit.mjs && node test/brief-eval.mjs",
+    "test": "npm run build && node test/smoke.mjs && node test/unit.mjs && node test/brief-eval.mjs && node test/dogfood.mjs",
+    "dogfood": "npm run build && node test/dogfood.mjs",
     "build": "tsc",
     "dev": "tsx src/cli.ts"
   },

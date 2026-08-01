@@ -134,6 +134,21 @@ git push -u origin main
 ## Roadmap
 
 - Lovable / Bolt / v0 adapters (API / export based)
-- Optional filesystem watcher for finer live diff attribution while `lore watch` runs
 - Brief quality iteration with larger eval sets — this is the surface where the product lives or dies
 - Richer `causes` linking beyond temporal `follows` + inferred supersedes/reverts
+
+## Dogfooding
+
+Success criteria are automated in `npm run dogfood` (week-long simulated Cursor project):
+
+1. Cold-start brief covers architecture + key decisions + failed attempts
+2. `why_file` returns reasoning with matching file/diff binding
+3. Incremental capture over many days without `failed_attempt` spam
+
+On a real machine with Cursor installed:
+
+```sh
+lore init && lore capture && lore brief
+lore watch          # polls adapters + watches filesystem for live diff hints
+lore serve          # MCP for your coding agent
+```

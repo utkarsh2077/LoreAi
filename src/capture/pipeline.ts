@@ -36,6 +36,11 @@ export interface CaptureResult {
   diffsAttributed: number;
 }
 
+export interface CaptureOptions {
+  /** Extra dirty paths from a live filesystem watcher. */
+  hintFiles?: string[];
+}
+
 /**
  * Pull new sessions from the adapters, convert each new user/assistant
  * exchange into a graph node, link temporal follows + part_of edges, then
@@ -44,7 +49,8 @@ export interface CaptureResult {
 export async function runCapture(
   graph: LoreGraph,
   projectRoot: string,
-  adapters: CaptureAdapter[]
+  adapters: CaptureAdapter[],
+  opts: CaptureOptions = {}
 ): Promise<CaptureResult> {
   let nodesCreated = 0;
   let sessionsSeen = 0;
@@ -53,6 +59,13 @@ export async function runCapture(
   const captureStartedAt = Date.now();
   const lastCaptureAt = Number(graph.getMeta("last-capture-at") ?? 0);
   const windowStart = lastCaptureAt > 0 ? lastCaptureAt : captureStartedAt - 86_400_000;
+
+  // Merge live watcher hints stored across ticks.
+  const pendingRaw = graph.getMeta("pending-fs-files");
+  const pendingHints: string[] = pendingRaw ? JSON.parse(pendingRaw) : [];
+  const hintFiles = [
+    ...new Set([...(opts.hintFiles ?? []), ...pendingHints]),
+  ];
 
   for (const adapter of adapters) {
     if (!adapter.available()) continue;
@@ -79,11 +92,13 @@ export async function runCapture(
   const snap = captureDiff(projectRoot, lastSha);
   if (snap.headSha) graph.setMeta("last-head-sha", snap.headSha);
 
+  const dirtyFiles = [...new Set([...snap.files, ...hintFiles])];
+
   const diffsAttributed = attributeDiffsToExchanges(
     graph,
     projectRoot,
     allCreated,
-    snap.files,
+    dirtyFiles,
     windowStart,
     captureStartedAt,
     lastSha
@@ -93,9 +108,18 @@ export async function runCapture(
   await inferSupersedesAndReverts(graph, allCreated);
 
   graph.setMeta("last-capture-at", String(captureStartedAt));
+  graph.setMeta("pending-fs-files", "[]");
   graph.touchMutation();
 
   return { sessionsSeen, nodesCreated, diffsAttributed };
+}
+
+/** Record filesystem changes between capture ticks (used by `lore watch`). */
+export function noteFsChanges(graph: LoreGraph, files: string[]): void {
+  const pendingRaw = graph.getMeta("pending-fs-files");
+  const pending: string[] = pendingRaw ? JSON.parse(pendingRaw) : [];
+  const merged = [...new Set([...pending, ...files.filter(Boolean)])];
+  graph.setMeta("pending-fs-files", JSON.stringify(merged.slice(-500)));
 }
 
 /**
