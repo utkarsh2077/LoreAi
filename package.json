@@ -1,20 +1,33 @@
 {
   "name": "lore",
   "version": "0.1.0",
-  "main": "index.js",
-  "scripts": {
-    "test": "node test/smoke.mjs",
-    "build": "tsc",
-    "dev": "tsx src/cli.ts"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "MIT",
   "description": "Lore versions understanding. Git versions code.",
   "type": "module",
   "bin": {
     "lore": "./dist/cli.js"
   },
+  "exports": {
+    ".": "./dist/cli.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "test": "npm run build && node test/smoke.mjs && node test/unit.mjs && node test/brief-eval.mjs && node test/dogfood.mjs",
+    "dogfood": "npm run build && node test/dogfood.mjs",
+    "build": "tsc",
+    "dev": "tsx src/cli.ts"
+  },
+  "keywords": [
+    "mcp",
+    "ai",
+    "context",
+    "git",
+    "lore"
+  ],
+  "author": "",
+  "license": "MIT",
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.1",
     "@modelcontextprotocol/sdk": "^1.29.0",
@@ -27,8 +40,5 @@
     "@types/node": "^25.9.2",
     "tsx": "^4.22.4",
     "typescript": "^6.0.3"
-  },
-  "files": [
-    "dist"
-  ]
+  }
 }

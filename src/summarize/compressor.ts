@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import crypto from "node:crypto";
 import type { LoreGraph } from "../db/graph.js";
 import type { LoreNode } from "../types.js";
 import { recentCommits } from "../capture/git.js";
@@ -13,16 +14,14 @@ import { recentCommits } from "../capture/git.js";
 
 const MODEL = process.env.LORE_MODEL ?? "claude-opus-4-8";
 const BRIEF_KEY = "project-brief";
-const BRIEF_STAMP_KEY = "project-brief-node-count";
+const BRIEF_HASH_KEY = "project-brief-content-hash";
 
 function fmtDate(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
 function nodeDigest(n: LoreNode, reasoningChars: number): string {
-  const lines = [
-    `[${fmtDate(n.ts)}] (${n.kind}, ${n.platform}) ${n.title}`,
-  ];
+  const lines = [`[${fmtDate(n.ts)}] (${n.kind}, ${n.platform}) ${n.title}`];
   if (n.files.length) lines.push(`  files: ${n.files.slice(0, 12).join(", ")}`);
   if (n.reasoning) {
     lines.push(`  ${n.reasoning.slice(0, reasoningChars).replace(/\n/g, "\n  ")}`);
@@ -40,6 +39,13 @@ export function buildRawHistory(graph: LoreGraph, projectRoot: string): string {
   const sections: string[] = [];
   const commits = recentCommits(projectRoot, 15);
   if (commits) sections.push(`## Recent commits\n${commits}`);
+
+  const hotFiles = [
+    ...new Set(nodes.filter((n) => n.files.length).flatMap((n) => n.files)),
+  ].slice(-40);
+  if (hotFiles.length) {
+    sections.push(`## Hot files\n${hotFiles.map((f) => `- ${f}`).join("\n")}`);
+  }
 
   if (decisions.length) {
     sections.push(
@@ -72,6 +78,7 @@ Write a project brief in markdown with exactly these sections:
 ## Current architecture — components, key files, and how they fit together. Only state what the history supports.
 ## Key decisions — each as "decision — reasoning" bullets. Preserve the WHY; that is the entire point.
 ## Failed attempts — approaches that were tried and abandoned, and why, so the next AI does not retry them.
+## Hot files — paths that appear most often in recent changes.
 ## Current state & loose ends — what was most recently worked on, anything left unfinished or known-broken.
 
 Rules: be specific (file names, library names, error messages). Never invent facts not in the material. If a section has no support in the material, write "Nothing captured yet." Keep the whole brief under 800 words — it must be cheap to read on every cold start.`;
@@ -99,7 +106,7 @@ async function summarizeWithClaude(raw: string): Promise<string> {
 }
 
 /** Deterministic fallback brief when no API key is configured. */
-function heuristicBrief(graph: LoreGraph, projectRoot: string): string {
+export function heuristicBrief(graph: LoreGraph, projectRoot: string): string {
   const nodes = graph.allNodes().filter((n) => n.kind !== "session");
   const pick = (kind: string, n: number) =>
     nodes.filter((x) => x.kind === kind).slice(-n);
@@ -116,11 +123,18 @@ function heuristicBrief(graph: LoreGraph, projectRoot: string): string {
           .join("\n")
       : "Nothing captured yet.";
 
-  const recentFiles = [
-    ...new Set(nodes.slice(-25).flatMap((n) => n.files)),
-  ].slice(0, 25);
+  const fileFreq = new Map<string, number>();
+  for (const n of nodes) {
+    for (const f of n.files) fileFreq.set(f, (fileFreq.get(f) ?? 0) + 1);
+  }
+  const hotFiles = [...fileFreq.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 20)
+    .map(([f]) => f);
+
   const commits = recentCommits(projectRoot, 10);
   const last = nodes[nodes.length - 1];
+  const platforms = graph.counts().platforms.join(", ");
 
   return [
     "# Project Brief",
@@ -129,17 +143,30 @@ function heuristicBrief(graph: LoreGraph, projectRoot: string): string {
     "",
     "## What this project is",
     last
-      ? `A project with ${nodes.length} captured changes across platform(s): ${graph.counts().platforms.join(", ")}. Most recent work: "${last.title}".`
+      ? `A project with ${nodes.length} captured changes across platform(s): ${platforms}. Most recent work: "${last.title}".`
       : "Nothing captured yet.",
     "",
-    "## Recently touched files",
-    recentFiles.length ? recentFiles.map((f) => `- ${f}`).join("\n") : "Nothing captured yet.",
+    "## Current architecture",
+    hotFiles.length
+      ? `Key files observed in history:\n${hotFiles
+          .slice(0, 12)
+          .map((f) => `- ${f}`)
+          .join("\n")}`
+      : "Nothing captured yet.",
     "",
     "## Key decisions",
     bullets(pick("decision", 15), 300),
     "",
     "## Failed attempts",
     bullets(pick("failed_attempt", 15), 300),
+    "",
+    "## Hot files",
+    hotFiles.length ? hotFiles.map((f) => `- ${f}`).join("\n") : "Nothing captured yet.",
+    "",
+    "## Current state & loose ends",
+    last
+      ? `- Most recent: [${fmtDate(last.ts)}] ${last.title}`
+      : "Nothing captured yet.",
     "",
     "## Recent changes",
     bullets(pick("change", 15)),
@@ -153,26 +180,30 @@ export interface BriefOptions {
   refresh?: boolean;
 }
 
+/** Hash of graph content used to invalidate cached briefs. */
+export function briefContentStamp(graph: LoreGraph): string {
+  return graph.contentHash();
+}
+
 /**
- * Get the project brief, regenerating when the graph has grown since the
- * cached version was produced.
+ * Get the project brief, regenerating when graph content changes
+ * (not merely when node count changes).
  */
 export async function getProjectBrief(
   graph: LoreGraph,
   projectRoot: string,
   opts: BriefOptions = {}
 ): Promise<string> {
-  const { nodes } = graph.counts();
+  const stamp = briefContentStamp(graph);
   const cached = graph.getMeta(BRIEF_KEY);
-  const stamp = Number(graph.getMeta(BRIEF_STAMP_KEY) ?? -1);
-  if (cached && stamp === nodes && !opts.refresh) return cached;
+  const cachedStamp = graph.getMeta(BRIEF_HASH_KEY);
+  if (cached && cachedStamp === stamp && !opts.refresh) return cached;
 
   let brief: string;
   if (process.env.ANTHROPIC_API_KEY) {
     try {
       brief = await summarizeWithClaude(buildRawHistory(graph, projectRoot));
     } catch (err) {
-      // Network/auth failure must not break cold start — degrade, loudly.
       const reason = err instanceof Error ? err.message : String(err);
       brief = `${heuristicBrief(graph, projectRoot)}\n\n_(LLM summarization failed: ${reason})_`;
     }
@@ -181,6 +212,27 @@ export async function getProjectBrief(
   }
 
   graph.setMeta(BRIEF_KEY, brief);
-  graph.setMeta(BRIEF_STAMP_KEY, String(nodes));
+  graph.setMeta(BRIEF_HASH_KEY, stamp);
+  // Keep legacy stamp cleared so old caches don't confuse status tooling.
+  graph.setMeta("project-brief-node-count", "");
   return brief;
+}
+
+/** Evaluate a brief against expected substring bullets (for fixtures). */
+export function scoreBrief(
+  brief: string,
+  expectedBullets: string[]
+): { hit: number; total: number; missing: string[] } {
+  const lower = brief.toLowerCase();
+  const missing: string[] = [];
+  let hit = 0;
+  for (const b of expectedBullets) {
+    if (lower.includes(b.toLowerCase())) hit++;
+    else missing.push(b);
+  }
+  return { hit, total: expectedBullets.length, missing };
+}
+
+export function hashRaw(s: string): string {
+  return crypto.createHash("sha256").update(s).digest("hex").slice(0, 16);
 }

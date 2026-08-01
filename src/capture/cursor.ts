@@ -85,6 +85,17 @@ function bubbleRole(b: Record<string, unknown>): "user" | "assistant" {
   return b.type === 1 || b.type === "user" ? "user" : "assistant";
 }
 
+function bubbleTs(b: Record<string, unknown>): number | undefined {
+  const n = Number(
+    b.ts ??
+      b.timestamp ??
+      b.createdAt ??
+      (b.timingInfo as { clientEndTime?: number } | undefined)?.clientEndTime ??
+      0
+  );
+  return n > 0 ? n : undefined;
+}
+
 /** Find workspaceStorage dirs whose workspace.json points at projectRoot. */
 function workspaceStorageDirsFor(projectRoot: string): string[] {
   const wsRoot = path.join(cursorUserDir(), "workspaceStorage");
@@ -144,7 +155,11 @@ function legacyChatSessions(wsDir: string): CapturedSession[] {
     for (const tab of data.tabs) {
       const bubbles = Array.isArray(tab.bubbles) ? (tab.bubbles as Record<string, unknown>[]) : [];
       const messages: CapturedMessage[] = bubbles
-        .map((b) => ({ role: bubbleRole(b), text: bubbleText(b) }))
+        .map((b) => ({
+          role: bubbleRole(b),
+          text: bubbleText(b),
+          ts: bubbleTs(b),
+        }))
         .filter((m) => m.text.trim());
       if (!messages.length) continue;
       sessions.push({
@@ -192,7 +207,11 @@ function loadComposer(
   }
 
   const messages: CapturedMessage[] = bubbles
-    .map((b) => ({ role: bubbleRole(b), text: bubbleText(b) }))
+    .map((b) => ({
+      role: bubbleRole(b),
+      text: bubbleText(b),
+      ts: bubbleTs(b),
+    }))
     .filter((m) => m.text.trim());
   if (!messages.length) return null;
 

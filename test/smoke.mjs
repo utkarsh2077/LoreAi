@@ -125,7 +125,15 @@ await client.connect(transport);
 
 const tools = await client.listTools();
 const names = tools.tools.map((t) => t.name).sort();
-check("MCP exposes both tools", names.join(",") === "get_project_summary,query_change_graph", names.join(","));
+check(
+  "MCP exposes lore tools",
+  names.includes("get_project_summary") &&
+    names.includes("query_change_graph") &&
+    names.includes("why_file") &&
+    names.includes("get_decisions") &&
+    names.includes("get_failed_attempts"),
+  names.join(",")
+);
 
 const summary = await client.callTool({ name: "get_project_summary", arguments: {} });
 const summaryText = summary.content[0].text;
@@ -158,6 +166,28 @@ const fileQ = await client.callTool({
   arguments: { mode: "file", query: "app.js" },
 });
 check("file history finds diff-attached node", fileQ.content[0].text.includes("app.js"), fileQ.content[0].text.slice(0, 200));
+
+const why = await client.callTool({
+  name: "why_file",
+  arguments: { path: "app.js" },
+});
+check("why_file returns history", why.content[0].text.includes("app.js"), why.content[0].text.slice(0, 200));
+
+const decisions = await client.callTool({ name: "get_decisions", arguments: {} });
+check("get_decisions returns decision", /server-side|decision|SQLite/i.test(decisions.content[0].text), decisions.content[0].text.slice(0, 200));
+
+const fails = await client.callTool({ name: "get_failed_attempts", arguments: {} });
+check("get_failed_attempts returns failure", /webhook|revert/i.test(fails.content[0].text), fails.content[0].text.slice(0, 200));
+
+// set-kind correction
+r = run(["log", "-n", "50"]);
+const failId = (r.stdout.match(/^([0-9a-f]{16}).*failed_attempt/m) || [])[1];
+if (failId) {
+  r = run(["set-kind", failId, "note"]);
+  check("set-kind corrects node", r.status === 0 && r.stdout.includes("failed_attempt → note"), r.stdout + r.stderr);
+} else {
+  check("set-kind corrects node", false, "no failed_attempt id in log");
+}
 
 await client.close();
 fs.rmSync(tmp, { recursive: true, force: true });
