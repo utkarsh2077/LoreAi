@@ -15,6 +15,21 @@ interface NodeRow {
   meta: string;
 }
 
+/** Relations that form a reasoning thread (not membership or pure time). */
+export const CAUSAL_RELATIONS: EdgeRelation[] = [
+  "causes",
+  "supersedes",
+  "reverts",
+];
+
+/** Relations walked for "what happened around this node" including time order. */
+export const THREAD_RELATIONS: EdgeRelation[] = [
+  "causes",
+  "follows",
+  "supersedes",
+  "reverts",
+];
+
 function rowToNode(r: NodeRow): LoreNode {
   return {
     id: r.id,
@@ -56,6 +71,8 @@ export class LoreGraph {
         JSON.stringify(node.files),
         JSON.stringify(node.meta)
       );
+    this.syncNodeFiles(id, node.files);
+    this.touchMutation();
     return { ...node, id };
   }
 
@@ -63,6 +80,16 @@ export class LoreGraph {
     this.db
       .prepare(`UPDATE nodes SET diff = ?, files = ? WHERE id = ?`)
       .run(diff, JSON.stringify(files), id);
+    this.syncNodeFiles(id, files);
+    this.touchMutation();
+  }
+
+  setKind(id: string, kind: NodeKind): boolean {
+    const node = this.getNode(id);
+    if (!node) return false;
+    this.db.prepare(`UPDATE nodes SET kind = ? WHERE id = ?`).run(kind, id);
+    this.touchMutation();
+    return true;
   }
 
   insertEdge(src: string, dst: string, relation: EdgeRelation): void {
@@ -71,6 +98,7 @@ export class LoreGraph {
         `INSERT OR IGNORE INTO edges (src, dst, relation) VALUES (?, ?, ?)`
       )
       .run(src, dst, relation);
+    this.touchMutation();
   }
 
   getNode(id: string): LoreNode | null {
@@ -108,22 +136,36 @@ export class LoreGraph {
     return rows.map(rowToNode);
   }
 
-  edgesFrom(id: string): LoreEdge[] {
+  edgesFrom(id: string, relations?: EdgeRelation[]): LoreEdge[] {
+    if (!relations?.length) {
+      return this.db
+        .prepare(`SELECT src, dst, relation FROM edges WHERE src = ?`)
+        .all(id) as LoreEdge[];
+    }
+    const placeholders = relations.map(() => "?").join(",");
     return this.db
-      .prepare(`SELECT src, dst, relation FROM edges WHERE src = ?`)
-      .all(id) as LoreEdge[];
+      .prepare(
+        `SELECT src, dst, relation FROM edges WHERE src = ? AND relation IN (${placeholders})`
+      )
+      .all(id, ...relations) as LoreEdge[];
   }
 
-  edgesTo(id: string): LoreEdge[] {
+  edgesTo(id: string, relations?: EdgeRelation[]): LoreEdge[] {
+    if (!relations?.length) {
+      return this.db
+        .prepare(`SELECT src, dst, relation FROM edges WHERE dst = ?`)
+        .all(id) as LoreEdge[];
+    }
+    const placeholders = relations.map(() => "?").join(",");
     return this.db
-      .prepare(`SELECT src, dst, relation FROM edges WHERE dst = ?`)
-      .all(id) as LoreEdge[];
+      .prepare(
+        `SELECT src, dst, relation FROM edges WHERE dst = ? AND relation IN (${placeholders})`
+      )
+      .all(id, ...relations) as LoreEdge[];
   }
 
   /** Full-text search over titles, reasoning and file paths. */
   search(query: string, limit = 20): LoreNode[] {
-    // Sanitize into FTS5 prefix terms so natural-language questions don't
-    // trip FTS syntax errors on quotes/operators.
     const terms = query
       .split(/[^\p{L}\p{N}_]+/u)
       .filter((t) => t.length > 1)
@@ -141,21 +183,50 @@ export class LoreGraph {
     return rows.map(rowToNode);
   }
 
-  /** Nodes that touched a given file path (substring match on files JSON). */
+  /**
+   * Exact file-path lookup via node_files index. Falls back to normalized
+   * suffix match when an exact path is not stored.
+   */
   nodesTouchingFile(filePath: string, limit = 20): LoreNode[] {
+    const normalized = filePath.replace(/^\.\//, "").replace(/\\/g, "/");
+    const exact = this.db
+      .prepare(
+        `SELECT n.* FROM nodes n
+         JOIN node_files nf ON nf.node_id = n.id
+         WHERE nf.path = ? OR nf.path = ?
+         ORDER BY n.ts DESC LIMIT ?`
+      )
+      .all(normalized, filePath, limit) as NodeRow[];
+    if (exact.length) return exact.map(rowToNode);
+
+    // Suffix match for basename or partial path (still exact path segments).
     const rows = this.db
       .prepare(
-        `SELECT * FROM nodes WHERE files LIKE ? ORDER BY ts DESC LIMIT ?`
+        `SELECT n.* FROM nodes n
+         JOIN node_files nf ON nf.node_id = n.id
+         WHERE nf.path = ? OR nf.path LIKE ? OR nf.path LIKE ?
+         ORDER BY n.ts DESC LIMIT ?`
       )
-      .all(`%${filePath}%`, limit) as NodeRow[];
+      .all(
+        normalized,
+        `%/${normalized}`,
+        normalized.includes("/") ? normalized : `%/${normalized}`,
+        limit
+      ) as NodeRow[];
     return rows.map(rowToNode);
   }
 
   /**
-   * Walk the causal thread around a node: ancestors (what led here) and
-   * descendants (what this caused), up to `depth` hops in each direction.
+   * Walk the reasoning thread around a node.
+   * By default skips `part_of` (membership) so session containers do not
+   * pollute causal chains. Includes `follows` for temporal context plus
+   * true causal relations (`causes` / `supersedes` / `reverts`).
    */
-  thread(id: string, depth = 5): { ancestors: LoreNode[]; node: LoreNode | null; descendants: LoreNode[] } {
+  thread(
+    id: string,
+    depth = 5,
+    relations: EdgeRelation[] = THREAD_RELATIONS
+  ): { ancestors: LoreNode[]; node: LoreNode | null; descendants: LoreNode[] } {
     const node = this.getNode(id);
     if (!node) return { ancestors: [], node: null, descendants: [] };
 
@@ -166,7 +237,10 @@ export class LoreGraph {
       for (let d = 0; d < depth && frontier.length; d++) {
         const next: string[] = [];
         for (const cur of frontier) {
-          const edges = dir === "up" ? this.edgesTo(cur) : this.edgesFrom(cur);
+          const edges =
+            dir === "up"
+              ? this.edgesTo(cur, relations)
+              : this.edgesFrom(cur, relations);
           for (const e of edges) {
             const other = dir === "up" ? e.src : e.dst;
             if (seen.has(other)) continue;
@@ -186,6 +260,11 @@ export class LoreGraph {
     return { ancestors: walk(id, "up"), node, descendants: walk(id, "down") };
   }
 
+  /** Causal-only walk (no follows / part_of). */
+  causalThread(id: string, depth = 5) {
+    return this.thread(id, depth, CAUSAL_RELATIONS);
+  }
+
   counts(): { nodes: number; edges: number; sessions: number; platforms: string[] } {
     const nodes = (this.db.prepare(`SELECT COUNT(*) c FROM nodes`).get() as { c: number }).c;
     const edges = (this.db.prepare(`SELECT COUNT(*) c FROM edges`).get() as { c: number }).c;
@@ -198,6 +277,29 @@ export class LoreGraph {
       this.db.prepare(`SELECT DISTINCT platform p FROM nodes`).all() as { p: string }[]
     ).map((r) => r.p);
     return { nodes, edges, sessions, platforms };
+  }
+
+  /** Content fingerprint for brief cache invalidation. */
+  contentHash(): string {
+    const explicit = this.db
+      .prepare(
+        `SELECT id || '|' || kind || '|' || title || '|' || IFNULL(reasoning,'') || '|' || IFNULL(diff,'') || '|' || files AS payload
+         FROM nodes ORDER BY id`
+      )
+      .all() as { payload: string }[];
+    const h = crypto.createHash("sha256");
+    for (const r of explicit) h.update(r.payload);
+    h.update(`|edges:${this.counts().edges}`);
+    return h.digest("hex").slice(0, 24);
+  }
+
+  touchMutation(): void {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES ('graph-mutated-at', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .run(String(Date.now()));
   }
 
   // -- key/value meta (capture cursors, cached brief) ----------------------
@@ -216,5 +318,17 @@ export class LoreGraph {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`
       )
       .run(key, value);
+  }
+
+  private syncNodeFiles(nodeId: string, files: string[]): void {
+    this.db.prepare(`DELETE FROM node_files WHERE node_id = ?`).run(nodeId);
+    const ins = this.db.prepare(
+      `INSERT OR IGNORE INTO node_files (node_id, path) VALUES (?, ?)`
+    );
+    for (const f of files) {
+      if (typeof f === "string" && f.trim()) {
+        ins.run(nodeId, f.replace(/\\/g, "/"));
+      }
+    }
   }
 }

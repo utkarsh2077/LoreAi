@@ -10,8 +10,8 @@ import type { LoreNode } from "../types.js";
  * MCP serving layer.
  *
  * Layer 1 (cold start): get_project_summary — one read, instant orientation.
- * Layer 2 (live queries): query_change_graph — search the graph and walk the
- * causal thread behind any change.
+ * Layer 2 (live queries): query_change_graph + focused helpers
+ * (get_decisions, get_failed_attempts, why_file).
  */
 
 function fmtNode(n: LoreNode, opts: { withDiff?: boolean } = {}): string {
@@ -43,7 +43,7 @@ export async function startMcpServer(projectRoot: string): Promise<void> {
     {
       title: "Get project summary",
       description:
-        "Read this FIRST when starting work on this project. Returns a compressed brief of the project's full development history captured across AI coding platforms: what it is, current architecture, key decisions and their reasoning, failed attempts not to repeat, and current loose ends.",
+        "Call FIRST on cold start before exploring code. Returns a short project brief: what the project is, architecture, key decisions (with why), failed attempts not to repeat, hot files, and loose ends. Prefer this over asking the user for project context. Use refresh=true only after substantial new capture.",
       inputSchema: {
         refresh: z
           .boolean()
@@ -58,7 +58,7 @@ export async function startMcpServer(projectRoot: string): Promise<void> {
         content: [
           {
             type: "text",
-            text: `${brief}\n\n---\n_Graph: ${c.nodes} nodes, ${c.edges} edges, ${c.sessions} sessions, platforms: ${c.platforms.join(", ") || "none"}. Use query_change_graph for specifics._`,
+            text: `${brief}\n\n---\n_Graph: ${c.nodes} nodes, ${c.edges} edges, ${c.sessions} sessions, platforms: ${c.platforms.join(", ") || "none"}. For specifics: why_file for a path, get_decisions / get_failed_attempts for curated lists, query_change_graph for search/thread._`,
           },
         ],
       };
@@ -70,7 +70,7 @@ export async function startMcpServer(projectRoot: string): Promise<void> {
     {
       title: "Query the change graph",
       description:
-        "Query the project's change-and-reasoning graph. Call this when you need to know WHY code is the way it is, what was tried before, or the history of a file. Modes: 'search' (full-text over reasoning/titles/files), 'file' (history of a path), 'thread' (walk the causal chain around a node id from a previous result), 'recent' (latest activity).",
+        "Search or walk the change-and-reasoning graph when you need WHY code is the way it is. Prefer why_file for a single path, get_decisions for architecture choices, get_failed_attempts before retrying an approach. Modes: 'search' (FTS over reasoning/titles/files), 'file' (exact path history), 'thread' (temporal+causal chain around a node id — excludes session membership edges), 'recent' (latest activity).",
       inputSchema: {
         mode: z
           .enum(["search", "file", "thread", "recent"])
@@ -140,9 +140,80 @@ export async function startMcpServer(projectRoot: string): Promise<void> {
     }
   );
 
+  server.registerTool(
+    "get_decisions",
+    {
+      title: "Get key decisions",
+      description:
+        "Return recorded architectural/product decisions with their reasoning. Use when you need the WHY behind structure, library choices, or approach — before proposing a redesign.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(50).optional().describe("Max decisions (default 15)"),
+      },
+    },
+    async ({ limit = 15 }) => {
+      const hits = graph.recentNodes(limit, "decision");
+      const text = hits.length
+        ? hits.map((n) => fmtNode(n)).join("\n\n---\n\n")
+        : "No decisions recorded yet. Use lore add -k decision, or capture sessions that contain decisions.";
+      return { content: [{ type: "text" as const, text }] };
+    }
+  );
+
+  server.registerTool(
+    "get_failed_attempts",
+    {
+      title: "Get failed attempts",
+      description:
+        "Return approaches that were tried and abandoned. Call this BEFORE retrying a similar approach so you do not repeat known dead ends.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(50).optional().describe("Max results (default 15)"),
+      },
+    },
+    async ({ limit = 15 }) => {
+      const hits = graph.recentNodes(limit, "failed_attempt");
+      const text = hits.length
+        ? hits.map((n) => fmtNode(n, { withDiff: true })).join("\n\n---\n\n")
+        : "No failed attempts recorded yet.";
+      return { content: [{ type: "text" as const, text }] };
+    }
+  );
+
+  server.registerTool(
+    "why_file",
+    {
+      title: "Why is this file the way it is?",
+      description:
+        "Best entry point for file-specific history. Returns nodes that exactly touch the path (with reasoning and optional diffs), newest first. Prefer over query_change_graph mode=file when answering 'why does this file look like this?'.",
+      inputSchema: {
+        path: z.string().describe("Project-relative file path"),
+        limit: z.number().int().min(1).max(50).optional().describe("Max results (default 10)"),
+        include_diffs: z
+          .boolean()
+          .optional()
+          .describe("Include code diffs (default true)"),
+      },
+    },
+    async ({ path: filePath, limit = 10, include_diffs = true }) => {
+      const hits = graph.nodesTouchingFile(filePath, limit);
+      if (!hits.length) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `No captured reasoning for "${filePath}". Try query_change_graph search with related keywords.`,
+            },
+          ],
+        };
+      }
+      const text =
+        `Why ${filePath} looks this way (${hits.length} node(s)):\n\n` +
+        hits.map((n) => fmtNode(n, { withDiff: include_diffs })).join("\n\n---\n\n");
+      return { content: [{ type: "text" as const, text }] };
+    }
+  );
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  // Keep the process alive; transport closes on stdin EOF.
 }
 
 function errText(msg: string) {

@@ -55,7 +55,10 @@ Add it to any MCP-capable tool (Claude Code, Cursor, Windsurf, …). The tool ge
 | MCP tool | Purpose |
 |---|---|
 | `get_project_summary` | Compressed project brief — read once on cold start |
-| `query_change_graph` | `search` / `file` / `thread` / `recent` queries over the reasoning graph |
+| `why_file` | Reasoning (+ diffs) for a specific path |
+| `get_decisions` | Curated architectural/product decisions |
+| `get_failed_attempts` | Abandoned approaches — call before retrying |
+| `query_change_graph` | `search` / `file` / `thread` / `recent` over the reasoning graph |
 
 ### LLM-compressed briefs
 
@@ -69,6 +72,7 @@ Set `ANTHROPIC_API_KEY` and Lore distills the raw history with Claude (`claude-o
 | `lore capture` | One-shot capture from supported platforms |
 | `lore watch [-i 60]` | Capture daemon (polling) |
 | `lore add <title> -m <why> -k decision\|failed_attempt\|note` | Manually record reasoning |
+| `lore set-kind <id> <kind>` | Correct a node's kind (stored as training signal) |
 | `lore log` / `lore show <id>` | Inspect the graph / walk a node's causal thread |
 | `lore query <text>` | Full-text search reasoning, titles, files |
 | `lore brief [--refresh]` | Print the cold-start brief |
@@ -81,21 +85,27 @@ Set `ANTHROPIC_API_KEY` and Lore distills the raw history with Claude (`claude-o
 ```
 src/
   types.ts                 node/edge/adapter contracts
-  db/database.ts           SQLite schema (nodes, edges, meta, FTS5)
-  db/graph.ts              graph operations: insert, search, thread walk
-  capture/cursor.ts        Cursor adapter — reads workspaceStorage/globalStorage state.vscdb
-  capture/git.ts           diff + commit capture
-  capture/pipeline.ts      sessions → exchange nodes + causal edges + diff attachment
-  summarize/compressor.ts  LLM (Claude) brief compression + heuristic fallback
-  mcp/server.ts            MCP server: get_project_summary, query_change_graph
-  cli.ts                   commander CLI + watch daemon
+  db/database.ts           SQLite schema + versioned migrations (nodes, edges, meta, FTS5, node_files)
+  db/graph.ts              graph ops: insert, exact file index, causal/temporal thread walks
+  capture/cursor.ts        Cursor adapter — workspaceStorage/globalStorage state.vscdb
+  capture/claude-code.ts   Claude Code adapter — ~/.claude/projects JSONL transcripts
+  capture/windsurf.ts      Windsurf adapter — VS Code-like state.vscdb chat/cascade keys
+  capture/classify.ts      exchange kind heuristics (+ optional LLM for ambiguous cases)
+  capture/link.ts          supersedes/reverts inference
+  capture/git.ts           diff capture, per-file diffs, mtime windows
+  capture/pipeline.ts      sessions → exchange nodes + follows/part_of + time-window diff attribution
+  summarize/compressor.ts  LLM (Claude) brief compression + heuristic fallback + content-hash cache
+  mcp/server.ts            MCP: get_project_summary, query_change_graph, why_file, get_decisions, get_failed_attempts
+  cli.ts                   commander CLI + non-overlapping watch daemon
 ```
 
-**Node kinds:** `change`, `decision`, `failed_attempt`, `session`, `note`. Exchanges are classified heuristically at capture time (e.g. "revert / didn't work" → `failed_attempt`; "let's go with / decided" → `decision`).
+**Node kinds:** `change`, `decision`, `failed_attempt`, `session`, `note`. Exchanges are classified from user intent + assistant conclusion (not the whole blob). Correct with `lore set-kind <id> <kind>`.
 
-**Edges:** `causes` (the reasoning thread), `part_of` (exchange → session), plus `supersedes` / `reverts` / `follows` / `relates_to` reserved for richer linking.
+**Edges:** `follows` (turn order in a session), `part_of` (exchange → session), `supersedes` / `reverts` (inferred), `causes` / `relates_to` reserved. Thread walks exclude `part_of` so session containers do not pollute reasoning chains.
 
-**Cursor adapter:** finds the `workspaceStorage/<hash>/workspace.json` matching your project, lists composer sessions from `composer.composerData`, loads conversations from `globalStorage/state.vscdb` (`composerData:*`, with `bubbleId:*` fallback for newer builds), and also reads the legacy `aichat` panel format. All parsing is defensive — Cursor's format is undocumented and shifts between releases. Capture is incremental (cursors stored in the `meta` table).
+**Diff attribution:** files modified in an exchange's time window (and paths mentioned in the exchange) are attached to that node — not the whole working-tree diff on the newest node.
+
+**Adapters:** Cursor (primary), Claude Code (JSONL), Windsurf (local storage). Capture is incremental (cursors in `meta`); sessions are deduped by content fingerprint when platform IDs reshuffle.
 
 ## Testing
 
@@ -103,7 +113,7 @@ src/
 npm test
 ```
 
-The smoke test builds a fake project plus fake Cursor storage (real SQLite schema), runs init/capture/query/brief through the CLI, then connects a real MCP client over stdio and exercises both tools — 16 assertions end to end.
+`npm test` runs the TypeScript build, an end-to-end smoke test (fake Cursor storage → CLI → MCP), unit tests (classification, edge semantics, file index, brief cache, Claude adapter fixture), and a small brief-quality eval over fixture projects.
 
 ## Publish to GitHub
 
@@ -123,7 +133,7 @@ git push -u origin main
 
 ## Roadmap
 
-- Adapters: Claude Code (JSONL transcripts), Windsurf, Lovable/Bolt/v0 (API-based)
-- Per-exchange diff attribution (filesystem watcher correlating saves to chat turns)
-- LLM-assisted edge inference (`supersedes`/`reverts` detection at capture time)
-- Brief quality iteration — this is the surface where the product lives or dies
+- Lovable / Bolt / v0 adapters (API / export based)
+- Optional filesystem watcher for finer live diff attribution while `lore watch` runs
+- Brief quality iteration with larger eval sets — this is the surface where the product lives or dies
+- Richer `causes` linking beyond temporal `follows` + inferred supersedes/reverts

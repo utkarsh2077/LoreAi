@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { dbPath, isInitialized, openDb } from "./db/database.js";
 import { LoreGraph } from "./db/graph.js";
 import { CursorAdapter } from "./capture/cursor.js";
+import { ClaudeCodeAdapter } from "./capture/claude-code.js";
+import { WindsurfAdapter } from "./capture/windsurf.js";
 import { runCapture } from "./capture/pipeline.js";
 import { getProjectBrief } from "./summarize/compressor.js";
 import { startMcpServer } from "./mcp/server.js";
@@ -20,7 +23,7 @@ function graphFor(root: string): LoreGraph {
 }
 
 function adapters(): CaptureAdapter[] {
-  return [new CursorAdapter()];
+  return [new CursorAdapter(), new ClaudeCodeAdapter(), new WindsurfAdapter()];
 }
 
 program
@@ -51,7 +54,10 @@ program
     const graph = graphFor(root);
     const result = await runCapture(graph, root, adapters());
     console.log(
-      `Captured ${result.nodesCreated} new node(s) from ${result.sessionsSeen} session(s).`
+      `Captured ${result.nodesCreated} new node(s) from ${result.sessionsSeen} session(s)` +
+        (result.diffsAttributed
+          ? `, attributed diffs to ${result.diffsAttributed} node(s).`
+          : ".")
     );
   });
 
@@ -64,16 +70,25 @@ program
     const graph = graphFor(root);
     const interval = Math.max(5, Number(opts.interval)) * 1000;
     console.log(`lore: watching for AI sessions every ${interval / 1000}s (ctrl-c to stop)`);
+    let running = false;
     const tick = async () => {
+      if (running) {
+        console.warn(`[lore] skipping tick — previous capture still running`);
+        return;
+      }
+      running = true;
       try {
         const r = await runCapture(graph, root, adapters());
         if (r.nodesCreated > 0) {
           console.log(
-            `[${new Date().toISOString()}] +${r.nodesCreated} node(s) from ${r.sessionsSeen} session(s)`
+            `[${new Date().toISOString()}] +${r.nodesCreated} node(s) from ${r.sessionsSeen} session(s)` +
+              (r.diffsAttributed ? ` (diffs→${r.diffsAttributed})` : "")
           );
         }
       } catch (err) {
         console.error(`[lore] capture error:`, err instanceof Error ? err.message : err);
+      } finally {
+        running = false;
       }
     };
     await tick();
@@ -110,6 +125,37 @@ program
       meta: {},
     });
     console.log(`Recorded ${node.kind} ${node.id}: ${node.title}`);
+  });
+
+program
+  .command("set-kind <id> <kind>")
+  .description("Correct a node's kind (feeds future classification quality)")
+  .action((id: string, kind: string) => {
+    const root = projectRoot(program.opts());
+    const graph = graphFor(root);
+    const kinds: NodeKind[] = ["decision", "failed_attempt", "note", "change", "session"];
+    if (!kinds.includes(kind as NodeKind)) {
+      console.error(`kind must be one of: ${kinds.join(", ")}`);
+      process.exit(1);
+    }
+    const prev = graph.getNode(id);
+    if (!prev) {
+      console.error(`No node ${id}`);
+      process.exit(1);
+    }
+    graph.setKind(id, kind as NodeKind);
+    // Record correction for future classifier tuning.
+    const corrections = graph.getMeta("kind-corrections");
+    const list: unknown[] = corrections ? JSON.parse(corrections) : [];
+    list.push({
+      id,
+      from: prev.kind,
+      to: kind,
+      at: Date.now(),
+      title: prev.title,
+    });
+    graph.setMeta("kind-corrections", JSON.stringify(list.slice(-200)));
+    console.log(`Updated ${id}: ${prev.kind} → ${kind}`);
   });
 
 program
@@ -206,7 +252,7 @@ program
 
 program
   .command("serve")
-  .description("Start the MCP server (stdio) exposing get_project_summary + query_change_graph")
+  .description("Start the MCP server (stdio) exposing Lore tools")
   .action(async () => {
     const root = projectRoot(program.opts());
     await startMcpServer(root);
@@ -217,20 +263,19 @@ program
   .description("Print MCP client config JSON for this project")
   .action(() => {
     const root = projectRoot(program.opts());
-    console.log(
-      JSON.stringify(
-        {
-          mcpServers: {
-            lore: {
-              command: "npx",
-              args: ["-y", "lore", "-p", root, "serve"],
-            },
-          },
+    // Prefer the built CLI next to this file when running from a checkout;
+    // fall back to npx for published installs.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const localCli = path.join(here, "cli.js");
+    const config = {
+      mcpServers: {
+        lore: {
+          command: "node",
+          args: [localCli, "-p", root, "serve"],
         },
-        null,
-        2
-      )
-    );
+      },
+    };
+    console.log(JSON.stringify(config, null, 2));
   });
 
 program.parseAsync().catch((err) => {
